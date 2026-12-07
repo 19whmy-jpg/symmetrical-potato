@@ -1,0 +1,124 @@
+name: Build NovaKey Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Prepare Android SDK (API 35)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKMANAGER="$(command -v sdkmanager || find "$SDK/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo 'ERROR: Android sdkmanager was not found' >&2
+            exit 1
+          fi
+          (set +o pipefail; yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null 2>&1) || true
+          if [[ ! -d "$SDK/platforms/android-35" || ! -d "$SDK/build-tools/35.0.0" ]]; then
+            (set +o pipefail; yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK" --install 'platforms;android-35' 'build-tools;35.0.0')
+          fi
+          test -d "$SDK/platforms/android-35"
+          test -d "$SDK/build-tools/35.0.0"
+
+      - name: Locate Android project (root, folder, or ZIP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "$GITHUB_WORKSPACE/settings.gradle" || -f "$GITHUB_WORKSPACE/settings.gradle.kts" ]]; then
+            project_dir="$GITHUB_WORKSPACE"
+          elif [[ -f "$GITHUB_WORKSPACE/NovaKey-Native-Android/settings.gradle" || -f "$GITHUB_WORKSPACE/NovaKey-Native-Android/settings.gradle.kts" ]]; then
+            project_dir="$GITHUB_WORKSPACE/NovaKey-Native-Android"
+          else
+            mapfile -d '' archives < <(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -name '*.zip' -print0)
+            if [[ "${#archives[@]}" -ne 1 ]]; then
+              echo 'ERROR: Upload the extracted project, NovaKey-Native-Android folder, or a single ZIP in repo root.' >&2
+              exit 1
+            fi
+            extract_dir="$RUNNER_TEMP/novakey-extracted"
+            mkdir -p "$extract_dir"
+            unzip -q "${archives[0]}" -d "$extract_dir"
+            mapfile -d '' projects < <(find "$extract_dir" -maxdepth 6 -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -print0)
+            if [[ "${#projects[@]}" -ne 1 ]]; then
+              echo 'ERROR: Expected one settings.gradle inside source ZIP.' >&2
+              exit 1
+            fi
+            project_dir="$(dirname "${projects[0]}")"
+          fi
+
+          test -f "$project_dir/app/build.gradle"
+          APP_VER="$(grep -E "versionName[[:space:]]+" "$project_dir/app/build.gradle" | head -n 1 | sed -E "s/.*versionName[[:space:]]+['\"]([^'\"]+)['\"].*/\1/")"
+          APP_VER="${APP_VER:-3.6.0}"
+          echo "APP_VERSION=$APP_VER" >> "$GITHUB_ENV"
+          echo "PROJECT_DIR=$project_dir" >> "$GITHUB_ENV"
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$project_dir/local.properties"
+          echo "Building NovaKey Nexus v$APP_VER at $project_dir"
+
+      - name: Run Java syntax and logic checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          [[ -f tests/run-syntax.sh ]] && bash tests/run-syntax.sh
+          [[ -f tests/run-purejava.sh ]] && bash tests/run-purejava.sh
+          [[ -f tests/run-touchengine-compile.sh ]] && bash tests/run-touchengine-compile.sh
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          mkdir -p "$GITHUB_WORKSPACE/build-logs" "$GITHUB_WORKSPACE/apk-output"
+          gradle --no-daemon --console=plain :app:testDebugUnitTest :app:assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/gradle-build.log"
+          apk="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$apk"
+          cp "$apk" "$GITHUB_WORKSPACE/apk-output/NovaKey-Nexus-${APP_VERSION}-TabS9FE-debug.apk"
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NovaKey-build-failure-log
+          path: build-logs/gradle-build.log
+          if-no-files-found: ignore
+
+      - name: Upload APK as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NovaKey-Nexus-APK
+          path: apk-output/NovaKey-Nexus-${{ env.APP_VERSION }}-TabS9FE-debug.apk
+          if-no-files-found: error
+
+      - name: Publish APK to GitHub Releases
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: NovaKey Nexus v${{ env.APP_VERSION }} Tab S9 FE+ - Build ${{ github.run_number }}
+          files: apk-output/NovaKey-Nexus-${{ env.APP_VERSION }}-TabS9FE-debug.apk
+          prerelease: true
